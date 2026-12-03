@@ -10,7 +10,8 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from llm import PROVIDERS, categorise, config_from_env, rule_based_category
+from llm import (PROVIDERS, available_models, categorise, config_from_env, friendly_error,
+                 rule_based_category)
 from reconcile import check_running_balance, reconcile
 from report import build_excel, matches_table, summary_table
 
@@ -102,13 +103,35 @@ with st.sidebar:
                 st.markdown(f"[Get a {name} API key ↗]({preset['key_url']}) (paid)")
             api_key = st.text_input("API key", type="password", placeholder="Paste your key here",
                                     help="Used only to send this run's unmatched bank lines to "
-                                         "the provider. Not saved, logged or shared.")
-            model = st.text_input("Model", value=preset["model"],
-                                  help="Change this if the provider has renamed or retired "
-                                       "the default model.")
-            if api_key.strip():
-                llm_config = {**preset, "api_key": api_key.strip(), "model": model.strip()}
-                st.success("Key added. Click **Reconcile** to run with AI.")
+                                         "the provider. Not saved, logged or shared.").strip()
+            if api_key:
+                # Ask the provider which models this key can use. This also checks the key.
+                lists = st.session_state.setdefault("model_lists", {})
+                list_key = (preset["base_url"],
+                            hashlib.sha256(api_key.encode()).hexdigest())
+                if list_key not in lists:
+                    with st.spinner(f"Checking key and loading {name} models..."):
+                        try:
+                            lists[list_key] = available_models({**preset, "api_key": api_key})
+                        except Exception as exc:
+                            lists[list_key] = friendly_error(exc)
+                models = lists[list_key]
+                if isinstance(models, list) and models:
+                    model = st.selectbox(
+                        "Model", models, index=0,
+                        help=f"Loaded live from {name} for your key, best first. If the chosen "
+                             "model is busy or unavailable, the app switches to the next one "
+                             "automatically.")
+                    st.success(f"Key works ({len(models)} models available). "
+                               "Click **Reconcile** to run with AI.")
+                else:
+                    if isinstance(models, str):
+                        lists.pop(list_key)  # don't remember failures; retry next time
+                        st.error(f"Couldn't check the key: {models}")
+                    model = st.text_input("Model", value=preset["model"],
+                                          help="The model list couldn't be loaded, so type a "
+                                               "model name.")
+                llm_config = {**preset, "api_key": api_key, "model": model.strip()}
             else:
                 st.caption("No key yet, so keyword rules will be used.")
             st.caption("🔒 Your key stays in this browser session and is sent only to "
@@ -203,9 +226,14 @@ if categorised:
     used_llm = any(r["source"] == "LLM" for r in categorised)
     unresolved = sum(r["needs_review"] for r in categorised)
     if used_llm:
-        st.success(f"The LLM categorised {len(categorised)} bank-only transactions. "
-                   f"{unresolved} still need manual review.")
-    else:
+        model_used = next(r["model"] for r in categorised if r["source"] == "LLM")
+        st.success(f"The LLM (**{model_used}**) categorised "
+                   f"{sum(r['source'] == 'LLM' for r in categorised)} of {len(categorised)} "
+                   f"bank-only transactions. {unresolved} still need manual review.")
+        if llm_config and model_used != llm_config.get("model"):
+            st.caption(f"{llm_config.get('model')} was busy or unavailable, so the app "
+                       f"switched to {model_used} automatically.")
+    elif not llm_config:
         st.info(f"**AI is off,** so these {len(categorised)} transactions were categorised with "
                 f"simple keyword rules. {unresolved} could not be categorised at all and are "
                 "marked *Other* for manual review. To send them to an LLM instead, get a free "
