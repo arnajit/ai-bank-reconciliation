@@ -142,16 +142,16 @@ def test_failures_fall_back_to_rules_without_leaking_key(messy, status, hint):
 # ---- model list, retries and automatic switching ----------------------------
 def test_models_ranked_best_first():
     ranked = llm.rank_models(MODEL_LIST, llm.PROVIDERS["Google Gemini (free tier)"]["base_url"])
-    assert ranked[:3] == ["gemini-flash-latest", "gemini-3.5-flash", "gemini-3.6-flash-preview"]
+    assert ranked[:3] == ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-3.5-flash"]
     assert "embedding-001" not in ranked
 
 
 @pytest.mark.parametrize("failure", [404, 503, 429, "timeout"])
 def test_busy_or_missing_model_switches_automatically(messy, failure):
     rows, calls, _ = run(messy, "Google Gemini (free tier)",
-                         failing={"gemini-flash-latest": failure})
+                         failing={"gemini-flash-lite-latest": failure})
     assert all(r["source"] == "LLM" for r in rows)
-    assert rows[0]["model"] == "gemini-3.5-flash"
+    assert rows[0]["model"] == "gemini-3.5-flash-lite"
 
 
 def test_bad_key_does_not_try_other_models(messy):
@@ -161,7 +161,7 @@ def test_bad_key_does_not_try_other_models(messy):
 
 def test_gemini_asks_for_low_reasoning(messy):
     _, calls, _ = run(messy, "Google Gemini (free tier)")
-    assert all(c["body"].get("reasoning_effort") == "low" for c in calls)
+    assert all(c["body"].get("reasoning_effort") == "minimal" for c in calls)
     _, calls, _ = run(messy, "Groq (free tier)")
     assert all("reasoning_effort" not in c["body"] for c in calls)
 
