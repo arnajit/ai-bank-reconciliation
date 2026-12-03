@@ -1,0 +1,14 @@
+entry_id,date,party,reference,description,amount
+L001,2026-11-02,Sharma Traders,INV-1001,Sales receipt,45000
+L002,2026-11-03,Gupta Properties,RENT-NOV,Office rent,-25000
+L003,2026-11-05,Patel Electronics,INV-1002,Sales receipt,12500
+L004,2026-11-07,Staff Payroll,SAL-NOV,Salaries,-60000
+L005,2026-11-08,Rao & Sons,INV-1003,Sales receipt,18750
+L006,2026-11-10,Kumar Supplies,BILL-501,Purchase payment,-8400
+L007,2026-11-12,Mehta Enterprises,INV-1004,Sales receipt,32000
+L008,2026-11-14,Singh Logistics,INV-1005,Sales receipt,9999
+L009,2026-11-15,Bose Retail,INV-1006,Sales receipt,50000
+L010,2026-11-18,Ghosh Agencies,INV-1007,Sales receipt,7500
+L011,2026-11-19,Das Stationers,BILL-502,Stationery purchase,-3200
+L012,2026-11-19,Das Stationers,BILL-502,Stationery purchase,-3200
+L013,2026-11-28,Iyer Consulting,INV-1008,Sales receipt,15000

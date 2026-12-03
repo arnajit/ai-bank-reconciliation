@@ -1,0 +1,18 @@
+ledger_id,bank_txn_ids,status,match_type,note
+L001,B001,matched,exact,Same amount and date
+L002,B002,matched,exact,Same amount and date
+L003,B003,matched,exact,Same amount and date
+L004,B004,matched,exact,Same amount and date
+L005,B005,matched,date_window,Cheque deposited 3 days after invoice
+L006,B006,matched,date_window,Cheque cleared 2 days after bill
+L007,B010,matched,fuzzy,8 days late; party name misspelt and reference without hyphen
+L008,B011,matched,fuzzy,8 days late; typos in party name and reference (letter O for zero)
+L009,B007;B012,matched,split,Invoice paid in two parts that sum to 50000
+L010,B008,review,amount_difference,Customer paid 7450 against 7500; difference 50
+L011,B009,matched,exact,Same amount and date
+L012,,flagged,duplicate,"Same party, reference, date and amount as L011"
+L013,,unmatched_ledger,outstanding,Invoice not yet paid; no bank entry
+,B013,unmatched_bank,llm,Expected category: Refund / unidentified receipt
+,B014,unmatched_bank,llm,Expected category: Bank charges
+,B015,unmatched_bank,llm,Expected category: Bank charges
+,B016,unmatched_bank,llm,Expected category: Interest income
