@@ -210,10 +210,32 @@ def list_models(config: dict) -> list:
         headers = {"x-api-key": config["api_key"], "anthropic-version": "2023-06-01"}
     else:
         headers = {"Authorization": f"Bearer {config['api_key']}"}
-    response = requests.get(f"{base_url}/models", headers=headers, timeout=20)
+    try:
+        response = requests.get(f"{base_url}/models", headers=headers, timeout=20)
+        response.raise_for_status()
+        data = response.json().get("data", [])
+        models = [str(m.get("id", "")).removeprefix("models/") for m in data if m.get("id")]
+        if models:
+            return models
+    except requests.HTTPError as exc:
+        if _host(base_url) != "generativelanguage.googleapis.com" or is_key_error(exc):
+            raise
+    if _host(base_url) == "generativelanguage.googleapis.com":
+        return _list_gemini_native(config)
+    return []
+
+
+def _list_gemini_native(config: dict) -> list:
+    """Gemini's own model list (the key goes in a header, never in the URL)."""
+    response = requests.get(
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        headers={"x-goog-api-key": config["api_key"]},
+        params={"pageSize": 1000},
+        timeout=20,
+    )
     response.raise_for_status()
-    data = response.json().get("data", [])
-    return [str(m.get("id", "")).removeprefix("models/") for m in data if m.get("id")]
+    return [m["name"].removeprefix("models/") for m in response.json().get("models", [])
+            if "generateContent" in m.get("supportedGenerationMethods", [])]
 
 
 def _version(model_id: str) -> tuple:
@@ -245,16 +267,51 @@ def pick_model(model_ids: list, base_url: str):
     return ranked[0] if ranked else None
 
 
+_KEY_PATTERNS = r"(AIza[\w-]{10,}|sk-[\w-]{10,}|gsk_[\w-]{10,}|AQ\.[\w.-]{10,}|[A-Za-z0-9_-]{32,})"
+
+
+def _provider_message(response) -> str:
+    """The error text the provider sent back, with anything key-like removed."""
+    try:
+        body = response.json()
+        if isinstance(body, list) and body:
+            body = body[0]
+        error = body.get("error", body) if isinstance(body, dict) else {}
+        message = error.get("message", "") if isinstance(error, dict) else str(error)
+        details = json.dumps(error.get("details", "")) if isinstance(error, dict) else ""
+    except Exception:
+        message, details = getattr(response, "text", "")[:300], ""
+    text = f"{message} {details}"
+    return re.sub(_KEY_PATTERNS, "[hidden]", text).strip()
+
+
+def is_key_error(exc: Exception) -> bool:
+    """True when the provider rejected the API key itself.
+
+    Google returns 400 (not 401) for an invalid key, so the message is checked too.
+    """
+    if not isinstance(exc, requests.HTTPError) or exc.response is None:
+        return False
+    if exc.response.status_code in (401, 403):
+        return True
+    text = _provider_message(exc.response).lower()
+    return any(w in text for w in ("api_key_invalid", "api key not valid", "invalid api key",
+                                   "incorrect api key", "api key expired", "permission_denied"))
+
+
 def friendly_error(exc: Exception) -> str:
     """Short error text that never includes the API key."""
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
         code = exc.response.status_code
-        hints = {400: "the request was rejected (often an unsupported model)",
-                 401: "the API key was rejected", 403: "the API key is not allowed to use this model",
-                 404: "the model name was not found", 429: "rate limit or free quota reached",
-                 500: "the provider had an internal error", 503: "the model is overloaded right now",
-                 504: "the provider timed out"}
-        return f"HTTP {code}: {hints.get(code, 'request failed')}"
+        if is_key_error(exc):
+            return (f"HTTP {code}: the API key was rejected. Check that you copied the whole "
+                    "key, with no spaces, and that it is a key for this provider.")
+        hints = {400: "the request was rejected", 404: "the model name was not found",
+                 429: "rate limit or free quota reached", 500: "the provider had an internal error",
+                 503: "the model is overloaded right now", 504: "the provider timed out"}
+        detail = _provider_message(exc.response)
+        detail = f" ({detail[:160]})" if detail else ""
+        return f"HTTP {code}: {hints.get(code, 'request failed')}{detail}"
     if isinstance(exc, requests.Timeout):
         return "the request timed out"
     if isinstance(exc, requests.ConnectionError):
@@ -310,7 +367,7 @@ class _Session:
                 status = (exc.response.status_code
                           if isinstance(exc, requests.HTTPError) and exc.response is not None
                           else "timeout")
-                if status in (401, 403):
+                if status in (401, 403) or is_key_error(exc):
                     raise
                 if status == 400 and self.config.get("low_reasoning", True) and \
                         _host(self.config["base_url"]) == "generativelanguage.googleapis.com":
