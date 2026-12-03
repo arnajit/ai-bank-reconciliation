@@ -101,15 +101,23 @@ The public demo has no API key of its own, so the app guides each visitor to get
 
 All supported providers (Claude, OpenAI and OpenRouter work the same way):
 
-| Provider | API type | Default model (editable) |
+| Provider | API type | Starting model |
 |---|---|---|
-| Google Gemini (free tier) | OpenAI-compatible | `gemini-2.5-flash` |
+| Google Gemini (free tier) | OpenAI-compatible | `gemini-flash-latest` |
 | Groq (free tier) | OpenAI-compatible | `llama-3.3-70b-versatile` |
 | OpenRouter | OpenAI-compatible | `meta-llama/llama-3.3-70b-instruct:free` |
 | Anthropic Claude | Anthropic Messages API | `claude-sonnet-5-5` |
 | OpenAI | OpenAI | `gpt-4o-mini` |
 
-Providers rename and retire models over time, so the model field can be edited. Free-tier limits also change; check the provider's own page.
+**Models are loaded live.** As soon as you paste a key, the app asks the provider which models that key can use. This also checks that the key works. It then fills the **Model** dropdown, best first. Providers rename and retire models often, so nothing is hard-coded.
+
+**Busy models are handled automatically:**
+- **Overloaded, rate-limited or slow** (503, 429, timeout): the app waits, retries once, then switches to the next-best model.
+- **Missing or unsupported** (404, 400): it switches straight away.
+- **Limits:** it tries at most 4 models within 2.5 minutes, and tells you which model it ended up using.
+- **Gemini:** requests ask for low "thinking", which keeps responses fast.
+
+Free-tier limits change; check the provider's own page.
 
 **How keys are handled:**
 - **Use:** a pasted key stays in your browser session and is sent only in a request header to the provider you chose. It is never written to disk, logged, or shown in error messages.
@@ -151,7 +159,7 @@ docker run -p 7860:7860 --env-file .env bank-recon
 pytest
 ```
 
-53 tests cover:
+61 tests cover:
 - each matching pass, split and short payments, duplicates and outstanding items
 - the totals reconciling to the rupee
 - LLM reply parsing and validation, and the keyword fallback
@@ -161,7 +169,9 @@ pytest
   - every provider preset sends a valid request
   - the API key appears only in headers and never in error messages
   - large runs are split into chunks
-  - failures (401, 404, 429) fall back to rules
+  - failures (401, 404, 429, 503) fall back to rules
+  - models are ranked best first
+  - busy, missing or slow models trigger an automatic switch, but a bad key does not
 
 ## Project structure
 
