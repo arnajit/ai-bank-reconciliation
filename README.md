@@ -1,5 +1,10 @@
 # AI Bank Reconciliation Tool
 
+[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://arnajit-bank-reconciliation.streamlit.app/)
+
+**Live app: https://arnajit-bank-reconciliation.streamlit.app/**
+Open it, tick **Use sample data** and click **Reconcile** to see it work in seconds. No setup needed.
+
 Reconciling a bank statement against invoices is slow, manual work, especially with late payments, split payments, typos in references and unexplained bank charges. This app automates it: upload a bank statement and an invoice ledger, and it matches what it can, flags what needs a human, and explains every rupee of difference between the books and the bank.
 
 ## What it does
@@ -44,7 +49,9 @@ The ledger total is ₹90,949.00 and the bank total is ₹81,484.30. The app exp
 | Bank-only items (net) | −₹2,385.30 |
 | **Total** | **₹9,464.70** |
 
-## Running it
+## Running it locally
+
+The quickest way to try it is the [live app](https://arnajit-bank-reconciliation.streamlit.app/). To run it on your own machine:
 
 ```bash
 pip install -r requirements.txt
