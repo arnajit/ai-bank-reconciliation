@@ -1,8 +1,11 @@
 """Categorise bank-only transactions with an LLM.
 
-Works with either provider, chosen by which key is set in .env:
-  ANTHROPIC_API_KEY  -> Claude (Anthropic Messages API)
-  OPENAI_API_KEY     -> any OpenAI-compatible chat completions API
+The LLM settings come from one of two places:
+  1. A config passed in by the app, e.g. a key a visitor pastes in the
+     sidebar ("bring your own key"). See PROVIDERS for the presets.
+  2. Otherwise, environment variables / .env:
+       ANTHROPIC_API_KEY  -> Claude (Anthropic Messages API)
+       OPENAI_API_KEY     -> any OpenAI-compatible chat completions API
 
 The LLM must return JSON. Its answer is validated (known categories, real
 transaction and ledger IDs) and any transaction it gets wrong or skips falls
@@ -48,6 +51,64 @@ KEYWORD_RULES = [
 ]
 
 TIMEOUT_SECONDS = 60
+CHUNK_SIZE = 25            # transactions per LLM request
+MAX_LLM_TRANSACTIONS = 100  # cap per run; the rest use keyword rules
+
+# Presets for the "use your own API key" option. Gemini and Groq offer free
+# tiers; model names change over time, so the app lets users edit them.
+PROVIDERS = {
+    "Google Gemini (free tier)": {
+        "kind": "openai_compatible",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-2.5-flash",
+        "key_url": "https://aistudio.google.com/apikey",
+        "free": True,
+        "steps": ["Open Google AI Studio and sign in with any Google account.",
+                  "Click **Create API key** (no credit card needed).",
+                  "Copy the key and paste it below."],
+    },
+    "Groq (free tier)": {
+        "kind": "openai_compatible",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "key_url": "https://console.groq.com/keys",
+        "free": True,
+        "steps": ["Open the Groq console and sign up (Google or email).",
+                  "Click **Create API Key** (no credit card needed).",
+                  "Copy the key and paste it below."],
+    },
+    "OpenRouter": {
+        "kind": "openai_compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "meta-llama/llama-3.3-70b-instruct:free",
+        "key_url": "https://openrouter.ai/keys",
+    },
+    "Anthropic Claude": {
+        "kind": "anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "model": "claude-sonnet-5-5",
+        "key_url": "https://console.anthropic.com/settings/keys",
+    },
+    "OpenAI": {
+        "kind": "openai_compatible",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "key_url": "https://platform.openai.com/api-keys",
+    },
+}
+
+
+def config_from_env():
+    """LLM settings from environment variables, or None if no key is set."""
+    if os.getenv("ANTHROPIC_API_KEY"):
+        return {"kind": "anthropic", "api_key": os.environ["ANTHROPIC_API_KEY"],
+                "base_url": "https://api.anthropic.com/v1",
+                "model": os.getenv("LLM_MODEL", "claude-sonnet-5-5")}
+    if os.getenv("OPENAI_API_KEY"):
+        return {"kind": "openai_compatible", "api_key": os.environ["OPENAI_API_KEY"],
+                "base_url": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+                "model": os.getenv("LLM_MODEL", "gpt-4o-mini")}
+    return None
 
 
 def rule_based_category(description: str) -> str:
@@ -76,18 +137,20 @@ Reply with ONLY a JSON array, no other text:
 [{{"txn_id": "...", "category": "...", "suggested_entry_id": null, "reason": "..."}}]"""
 
 
-def _call_llm(prompt: str) -> str:
-    if os.getenv("ANTHROPIC_API_KEY"):
+def _call_llm(prompt: str, config: dict) -> str:
+    """Send one prompt and return the reply text. The key is only sent in a header."""
+    base_url = config["base_url"].rstrip("/")
+    if config["kind"] == "anthropic":
         response = requests.post(
-            "https://api.anthropic.com/v1/messages",
+            f"{base_url}/messages",
             headers={
-                "x-api-key": os.environ["ANTHROPIC_API_KEY"],
+                "x-api-key": config["api_key"],
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
             },
             json={
-                "model": os.getenv("LLM_MODEL", "claude-sonnet-5-5"),
-                "max_tokens": 1500,
+                "model": config["model"],
+                "max_tokens": 3000,
                 "messages": [{"role": "user", "content": prompt}],
             },
             timeout=TIMEOUT_SECONDS,
@@ -95,22 +158,30 @@ def _call_llm(prompt: str) -> str:
         response.raise_for_status()
         return "".join(b.get("text", "") for b in response.json()["content"])
 
-    if os.getenv("OPENAI_API_KEY"):
-        base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        response = requests.post(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
-            json={
-                "model": os.getenv("LLM_MODEL", "gpt-4o-mini"),
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0,
-            },
-            timeout=TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
+    response = requests.post(
+        f"{base_url}/chat/completions",
+        headers={"Authorization": f"Bearer {config['api_key']}"},
+        json={
+            "model": config["model"],
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+        },
+        timeout=TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"]["content"]
 
-    raise RuntimeError("No LLM API key set")
+
+def _friendly_error(exc: Exception) -> str:
+    """Short error text that never includes the API key."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        hints = {401: "the API key was rejected", 403: "the API key is not allowed to use this model",
+                 404: "the model name was not found", 429: "rate limit or free quota reached"}
+        return f"HTTP {code}: {hints.get(code, 'request failed')}"
+    if isinstance(exc, requests.Timeout):
+        return "the request timed out"
+    return type(exc).__name__ + ": " + str(exc)[:120]
 
 
 def parse_llm_json(text: str) -> list:
@@ -146,8 +217,13 @@ def validate(items: list, txn_ids: set, entry_ids: set) -> dict:
     return valid
 
 
-def categorise(bank_only, outstanding, use_llm: bool = True) -> list:
-    """Return one categorisation per bank-only transaction."""
+def categorise(bank_only, outstanding, use_llm: bool = True, config: dict = None) -> list:
+    """Return one categorisation per bank-only transaction.
+
+    Uses the LLM when use_llm is True and a config (or env key) is available.
+    Sends at most MAX_LLM_TRANSACTIONS, CHUNK_SIZE at a time. Anything the LLM
+    does not answer validly falls back to keyword rules.
+    """
     bank_rows = [
         {"txn_id": r.txn_id, "date": str(r.date.date()), "description": r.description,
          "amount": float(r.amount)}
@@ -161,17 +237,20 @@ def categorise(bank_only, outstanding, use_llm: bool = True) -> list:
     if not bank_rows:
         return []
 
+    config = config or (config_from_env() if use_llm else None)
     llm_answers, error = {}, None
-    if use_llm:
-        try:
-            raw = _call_llm(_build_prompt(bank_rows, outstanding_rows))
-            llm_answers = validate(
-                parse_llm_json(raw),
-                {r["txn_id"] for r in bank_rows},
-                {r["entry_id"] for r in outstanding_rows},
-            )
-        except Exception as exc:  # network, auth, bad JSON: fall back to rules
-            error = str(exc)
+    if use_llm and config:
+        entry_ids = {r["entry_id"] for r in outstanding_rows}
+        to_send = bank_rows[:MAX_LLM_TRANSACTIONS]
+        for start in range(0, len(to_send), CHUNK_SIZE):
+            chunk = to_send[start:start + CHUNK_SIZE]
+            try:
+                raw = _call_llm(_build_prompt(chunk, outstanding_rows), config)
+                llm_answers.update(validate(
+                    parse_llm_json(raw), {r["txn_id"] for r in chunk}, entry_ids))
+            except Exception as exc:  # network, auth, bad JSON: fall back to rules
+                error = _friendly_error(exc)
+                break
 
     results = []
     for row in bank_rows:
@@ -180,12 +259,13 @@ def categorise(bank_only, outstanding, use_llm: bool = True) -> list:
             results.append({**row, **answer, "source": "LLM",
                             "needs_review": answer["category"] == "Other"})
         else:
+            category = rule_based_category(row["description"])
             results.append({
                 **row,
-                "category": rule_based_category(row["description"]),
+                "category": category,
                 "suggested_entry_id": None,
                 "reason": "Keyword rule" + (f" (LLM unavailable: {error})" if error else ""),
                 "source": "Rules",
+                "needs_review": category == "Other",
             })
-            results[-1]["needs_review"] = results[-1]["category"] == "Other"
     return results

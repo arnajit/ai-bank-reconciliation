@@ -3,14 +3,14 @@
 Run with:  streamlit run app.py
 """
 
-import os
+import hashlib
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from llm import categorise
+from llm import PROVIDERS, categorise, config_from_env, rule_based_category
 from reconcile import check_running_balance, reconcile
 from report import build_excel, matches_table, summary_table
 
@@ -26,6 +26,41 @@ st.set_page_config(page_title="AI Bank Reconciliation", page_icon="🏦", layout
 st.title("🏦 AI Bank Reconciliation")
 st.caption("Match a bank statement against your invoice ledger, flag exceptions, "
            "and explain every rupee of difference.")
+
+def show_ai_guide():
+    """Shown until the visitor adds a key, so they know how to try the AI step."""
+    with st.container(border=True):
+        st.markdown("#### 🤖 See the AI in action: get a free API key in about a minute")
+        left, right = st.columns(2)
+        left.markdown(
+            "**Recommended: Google Gemini (free)**\n"
+            "1. Go to **[aistudio.google.com/apikey](https://aistudio.google.com/apikey)**\n"
+            "2. Sign in with any Google account\n"
+            "3. Click **Create API key** and copy it (no credit card needed)\n"
+            "4. In the sidebar, keep **Google Gemini** selected, paste the key\n"
+            "5. Choose **Messy sample** and click **Reconcile**")
+        right.markdown(
+            "**Alternative: Groq (free)**\n"
+            "1. Go to **[console.groq.com/keys](https://console.groq.com/keys)**\n"
+            "2. Sign up and click **Create API Key**\n"
+            "3. In the sidebar, choose **Groq**, paste the key and run\n\n"
+            "**What you'll see:** keyword rules and the LLM scored side by side on 39 messy "
+            "bank narrations, with the LLM's reasons and suggested invoice matches.")
+        st.caption("Without a key the app still works fully, using keyword rules for the "
+                   "bank-only items.")
+
+
+RECOMMENDED = "Google Gemini (free tier)"
+NO_AI = "Keyword rules only (no AI)"
+
+
+def provider_label(name):
+    if name == RECOMMENDED:
+        return "Google Gemini — free, recommended"
+    if name == "Groq (free tier)":
+        return "Groq — free"
+    return name
+
 
 # ---------------------------------------------------------------- inputs
 with st.sidebar:
@@ -45,13 +80,46 @@ with st.sidebar:
                    "Dates can be 2026-11-02 or 02-11-2026.")
 
     st.header("2. AI categorisation")
-    has_key = bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY"))
-    use_llm = st.checkbox("Use LLM for unmatched bank items", value=has_key, disabled=not has_key)
-    if not has_key:
-        st.caption("No LLM API key found, so keyword rules will be used. "
-                   "Add ANTHROPIC_API_KEY or OPENAI_API_KEY to .env to enable the LLM.")
+    server_config = config_from_env()
+    llm_config = None
+    if server_config:
+        use_llm = st.checkbox("Use LLM for unmatched bank items", value=True)
+        llm_config = server_config if use_llm else None
+    else:
+        provider = st.selectbox("Provider", list(PROVIDERS) + [NO_AI], index=0,
+                                format_func=provider_label,
+                                help="Gemini and Groq both have free tiers. Gemini is "
+                                     "recommended: it takes about a minute to get a key.")
+        if provider in PROVIDERS:
+            preset = PROVIDERS[provider]
+            name = provider.split(" (")[0]
+            if preset.get("free"):
+                st.markdown(f"**Get a free {name} key:** [{preset['key_url']}]"
+                            f"({preset['key_url']})")
+                st.markdown("\n".join(f"{i}. {step}" for i, step in
+                                      enumerate(preset["steps"], 1)))
+            else:
+                st.markdown(f"[Get a {name} API key ↗]({preset['key_url']}) (paid)")
+            api_key = st.text_input("API key", type="password", placeholder="Paste your key here",
+                                    help="Used only to send this run's unmatched bank lines to "
+                                         "the provider. Not saved, logged or shared.")
+            model = st.text_input("Model", value=preset["model"],
+                                  help="Change this if the provider has renamed or retired "
+                                       "the default model.")
+            if api_key.strip():
+                llm_config = {**preset, "api_key": api_key.strip(), "model": model.strip()}
+                st.success("Key added. Click **Reconcile** to run with AI.")
+            else:
+                st.caption("No key yet, so keyword rules will be used.")
+            st.caption("🔒 Your key stays in this browser session and is sent only to "
+                       f"{name}. Bank-only narrations and amounts are sent with it, so use "
+                       "sample data or non-sensitive files.")
+        use_llm = llm_config is not None
 
     run = st.button("Reconcile", type="primary", use_container_width=True)
+
+if not use_llm:
+    show_ai_guide()
 
 if folder is not None:
     ledger_df = pd.read_csv(folder / "ledger.csv")
@@ -86,8 +154,22 @@ except ValueError as exc:
     st.error(f"Could not read the files: {exc}")
     st.stop()
 
-with st.spinner("Categorising unmatched bank transactions..."):
-    categorised = categorise(result.bank_only, result.outstanding, use_llm=use_llm)
+# Streamlit reruns the script on every click, so LLM results are cached for the
+# session; the same data + provider + model + key never triggers a second call.
+cache_key = (
+    hashlib.sha256(pd.util.hash_pandas_object(result.bank_only, index=False).values).hexdigest(),
+    (llm_config or {}).get("base_url"), (llm_config or {}).get("model"),
+    hashlib.sha256((llm_config or {}).get("api_key", "").encode()).hexdigest(),
+)
+llm_cache = st.session_state.setdefault("llm_cache", {})
+if cache_key in llm_cache:
+    categorised = llm_cache[cache_key]
+else:
+    with st.spinner("Categorising unmatched bank transactions..."):
+        categorised = categorise(result.bank_only, result.outstanding,
+                                 use_llm=use_llm, config=llm_config)
+    if not any("LLM unavailable" in r["reason"] for r in categorised):
+        llm_cache[cache_key] = categorised  # failed calls are retried, not cached
 
 summary = result.summary()
 
@@ -126,37 +208,55 @@ if categorised:
     else:
         st.info(f"**AI is off,** so these {len(categorised)} transactions were categorised with "
                 f"simple keyword rules. {unresolved} could not be categorised at all and are "
-                "marked *Other* for manual review. With an LLM API key, the app sends them to "
-                "the LLM instead, which reads the narration's meaning rather than just "
-                "looking for keywords.")
+                "marked *Other* for manual review. To send them to an LLM instead, get a free "
+                "Google Gemini key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey), "
+                "paste it in the sidebar and click **Reconcile** again.")
+
+    llm_errors = {r["reason"] for r in categorised if "LLM unavailable" in r["reason"]}
+    if llm_errors:
+        st.warning("The LLM request failed, so keyword rules were used instead: "
+                   + next(iter(llm_errors)).split("LLM unavailable: ")[-1].rstrip(")"))
 
     answer_key = (folder / "expected_bank_only.csv") if folder is not None else None
+    key = None
     if answer_key is not None and answer_key.exists():
         key = pd.read_csv(answer_key, dtype=str).fillna("").set_index("txn_id")
-        compare = pd.DataFrame([{
-            "txn_id": r["txn_id"],
-            "description": r["description"],
-            "amount": r["amount"],
-            "app's category": r["category"],
-            "correct category": key.loc[r["txn_id"], "correct_category"]
-            if r["txn_id"] in key.index else "",
-        } for r in categorised])
-        compare["correct?"] = compare["app's category"] == compare["correct category"]
-        right = int(compare["correct?"].sum())
-        st.metric("Correctly categorised (checked against the answer key)",
-                  f"{right} of {len(compare)}")
-        wrong = compare[~compare["correct?"]]
+
+    compare = pd.DataFrame([{
+        "txn_id": r["txn_id"],
+        "description": r["description"],
+        "amount": r["amount"],
+        "keyword rules": rule_based_category(r["description"]),
+        **({"LLM": r["category"], "LLM suggested match": r["suggested_entry_id"] or "",
+            "LLM reason": r["reason"]} if used_llm else {}),
+        **({"correct": key.loc[r["txn_id"], "correct_category"]}
+           if key is not None and r["txn_id"] in key.index else {}),
+    } for r in categorised])
+
+    if "correct" in compare.columns:
+        cols = st.columns(2 if used_llm else 1)
+        rules_right = int((compare["keyword rules"] == compare["correct"]).sum())
+        cols[0].metric("Keyword rules: correct (vs answer key)",
+                       f"{rules_right} of {len(compare)}")
+        if used_llm:
+            llm_right = int((compare["LLM"] == compare["correct"]).sum())
+            cols[1].metric("LLM: correct (vs answer key)", f"{llm_right} of {len(compare)}",
+                           delta=f"{llm_right - rules_right:+d} vs rules")
+
+    if used_llm:
+        st.caption("Side by side: what keyword rules guess and what the LLM decided.")
+        st.dataframe(compare, hide_index=True, use_container_width=True)
+    elif "correct" in compare.columns:
+        wrong = compare[compare["keyword rules"] != compare["correct"]]
         if len(wrong):
-            label = "the LLM" if used_llm else "keyword rules"
-            with st.expander(f"Where {label} got it wrong ({len(wrong)})", expanded=not used_llm):
-                if not used_llm:
-                    st.caption("Typical keyword-rule failures: abbreviations they don't know "
-                               "(CHRGS, MAINT CHGS), merchants they can't recognise (RAZORPAY, "
-                               "AIRTEL, HDFC ERGO), and words hidden inside other words "
-                               "(\"CURRENT\" contains \"rent\", \"GST\" read as a bank charge, "
-                               "\"INT'L\" read as interest).")
-                st.dataframe(wrong.drop(columns="correct?"), hide_index=True,
-                             use_container_width=True)
+            with st.expander(f"Where keyword rules got it wrong ({len(wrong)})", expanded=True):
+                st.caption("Typical keyword-rule failures: abbreviations they don't know "
+                           "(CHRGS, MAINT CHGS), merchants they can't recognise (RAZORPAY, "
+                           "AIRTEL, HDFC ERGO), and words hidden inside other words "
+                           "(\"CURRENT\" contains \"rent\", \"GST\" read as a bank charge, "
+                           "\"INT'L\" read as interest). Paste a free Gemini key in the sidebar "
+                           "to see how an LLM handles the same lines.")
+                st.dataframe(wrong, hide_index=True, use_container_width=True)
 
 # ---------------------------------------------------------------- details
 tabs = st.tabs([

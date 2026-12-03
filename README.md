@@ -81,7 +81,43 @@ The messy sample shows the difference. Without an LLM, keyword rules categorise 
 | `ACH DR RAZORPAY SOFTWARE PVT LTD` | Other | Payment gateway fees |
 | `UPI/CR/…/RAMESH K/OKAXIS` | Other | Customer receipt, likely Ramesh Kumar & Co's unpaid invoice |
 
-When no API key is set, as on the public demo, the app says so clearly, marks unresolved items for manual review, and for the sample datasets shows exactly where the rules went wrong against the answer key. With a key, the same lines go to the LLM, and its answers are still validated before use.
+When no API key is set, the app says so clearly, marks unresolved items for manual review, and for the sample datasets shows exactly where the rules went wrong against the answer key.
+
+## Try the AI yourself (free API key)
+
+The public demo has no API key of its own, so the app guides each visitor to get a free one and paste it in. It takes about a minute.
+
+**Recommended: Google Gemini (free, no credit card)**
+1. Go to **[aistudio.google.com/apikey](https://aistudio.google.com/apikey)** and sign in with any Google account.
+2. Click **Create API key** and copy it.
+3. Open the [live app](https://arnajit-bank-reconciliation.streamlit.app/). **Google Gemini** is already selected in the sidebar, so just paste the key.
+4. Choose **Messy sample** and click **Reconcile**.
+
+**Alternative: Groq (free, no credit card)**
+1. Go to **[console.groq.com/keys](https://console.groq.com/keys)**, sign up, and click **Create API Key**.
+2. In the app's sidebar, choose **Groq**, paste the key and run.
+
+**What you'll see:** keyword rules and the LLM side by side on 39 messy bank narrations, each scored against the answer key, with the LLM's reason for every line and any invoice it suggests. For example, it links the `RAMESH K` payment to Ramesh Kumar & Co's unpaid invoice.
+
+All supported providers (Claude, OpenAI and OpenRouter work the same way):
+
+| Provider | API type | Default model (editable) |
+|---|---|---|
+| Google Gemini (free tier) | OpenAI-compatible | `gemini-2.5-flash` |
+| Groq (free tier) | OpenAI-compatible | `llama-3.3-70b-versatile` |
+| OpenRouter | OpenAI-compatible | `meta-llama/llama-3.3-70b-instruct:free` |
+| Anthropic Claude | Anthropic Messages API | `claude-sonnet-5-5` |
+| OpenAI | OpenAI | `gpt-4o-mini` |
+
+Providers rename and retire models over time, so the model field can be edited. Free-tier limits also change; check the provider's own page.
+
+**How keys are handled:**
+- **Use:** a pasted key stays in your browser session and is sent only in a request header to the provider you chose. It is never written to disk, logged, or shown in error messages.
+- **Limits:** at most 100 bank-only lines go to the LLM per run, 25 per request.
+- **Caching:** results are cached for the session, so clicking around the page doesn't repeat API calls.
+- **Data sent:** the LLM receives bank-only narrations and amounts, and the list of outstanding invoices. Use the sample data or non-sensitive files.
+
+If the request fails (wrong key, unknown model, rate limit), the app explains why and falls back to keyword rules.
 
 ## Running it locally
 
@@ -100,7 +136,7 @@ Pick a sample dataset in the sidebar and click **Reconcile**, or upload your own
 
 Dates can be `2026-11-02` or day-first like `02-11-2026`. Amounts can include commas and ₹. Positive amounts are money in, negative amounts are money out.
 
-**LLM provider:** set `ANTHROPIC_API_KEY` to use Claude, or `OPENAI_API_KEY` (with optional `OPENAI_BASE_URL`) for any OpenAI-compatible API. Without a key, the app uses keyword rules.
+**LLM provider:** paste a key in the sidebar (see above), or set one for the whole app in `.env` (or in Streamlit Cloud's **Secrets**): `ANTHROPIC_API_KEY` for Claude, or `OPENAI_API_KEY` with optional `OPENAI_BASE_URL` and `LLM_MODEL` for any OpenAI-compatible API. Without a key, the app uses keyword rules.
 
 **Docker:**
 
@@ -115,12 +151,17 @@ docker run -p 7860:7860 --env-file .env bank-recon
 pytest
 ```
 
-41 tests cover:
+53 tests cover:
 - each matching pass, split and short payments, duplicates and outstanding items
 - the totals reconciling to the rupee
 - LLM reply parsing and validation, and the keyword fallback
 - the Excel export
 - on the messy sample: real-world column formats, empty rows, debit/credit columns, the running balance check (including a deliberately tampered statement), all 261 ledger results against the answer key, and the documented keyword-rule mistakes
+- the LLM layer, with the network faked:
+  - every provider preset sends a valid request
+  - the API key appears only in headers and never in error messages
+  - large runs are split into chunks
+  - failures (401, 404, 429) fall back to rules
 
 ## Project structure
 
