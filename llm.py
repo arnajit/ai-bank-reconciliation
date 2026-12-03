@@ -60,7 +60,7 @@ PROVIDERS = {
     "Google Gemini (free tier)": {
         "kind": "openai_compatible",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-flash-latest",  # Google's alias for the current Flash model
         "key_url": "https://aistudio.google.com/apikey",
         "free": True,
         "steps": ["Open Google AI Studio and sign in with any Google account.",
@@ -172,6 +172,50 @@ def _call_llm(prompt: str, config: dict) -> str:
     return response.json()["choices"][0]["message"]["content"]
 
 
+# Words that mark models unsuited to a plain text-in, JSON-out request.
+_UNSUITABLE = ("embed", "tts", "audio", "image", "vision", "whisper", "guard", "live",
+               "transcribe", "moderation", "search", "realtime", "aqa", "learnlm", "gemma")
+# Preferred model families per provider, best first.
+_PREFERRED = {
+    "generativelanguage.googleapis.com": ["flash-latest", "flash", "pro"],
+    "api.groq.com": ["llama-3.3-70b", "llama", "gpt-oss", "qwen"],
+    "openrouter.ai": [":free"],
+    "api.anthropic.com": ["sonnet", "haiku", "opus"],
+    "api.openai.com": ["mini", "gpt"],
+}
+
+
+def list_models(config: dict) -> list:
+    """Ask the provider which models this key can use."""
+    base_url = config["base_url"].rstrip("/")
+    if config["kind"] == "anthropic":
+        headers = {"x-api-key": config["api_key"], "anthropic-version": "2023-06-01"}
+    else:
+        headers = {"Authorization": f"Bearer {config['api_key']}"}
+    response = requests.get(f"{base_url}/models", headers=headers, timeout=TIMEOUT_SECONDS)
+    response.raise_for_status()
+    data = response.json().get("data", [])
+    return [str(m.get("id", "")).removeprefix("models/") for m in data if m.get("id")]
+
+
+def _version(model_id: str) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", model_id)[:3])
+
+
+def pick_model(model_ids: list, base_url: str):
+    """Choose the best available text model: preferred family, stable, newest."""
+    usable = [m for m in model_ids if not any(w in m.lower() for w in _UNSUITABLE)]
+    host = re.sub(r"^https?://", "", base_url).split("/")[0]
+    for family in _PREFERRED.get(host, []) + [""]:
+        matches = [m for m in usable if family in m.lower()]
+        if not matches:
+            continue
+        stable = [m for m in matches if not any(w in m.lower() for w in
+                                                ("preview", "exp", "lite", "nano"))]
+        return max(stable or matches, key=lambda m: (_version(m), -len(m)))
+    return None
+
+
 def _friendly_error(exc: Exception) -> str:
     """Short error text that never includes the API key."""
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
@@ -240,15 +284,34 @@ def categorise(bank_only, outstanding, use_llm: bool = True, config: dict = None
     config = config or (config_from_env() if use_llm else None)
     llm_answers, error = {}, None
     if use_llm and config:
+        config = dict(config)
         entry_ids = {r["entry_id"] for r in outstanding_rows}
         to_send = bank_rows[:MAX_LLM_TRANSACTIONS]
-        for start in range(0, len(to_send), CHUNK_SIZE):
+        retried_model = False
+        start = 0
+        while start < len(to_send):
             chunk = to_send[start:start + CHUNK_SIZE]
             try:
                 raw = _call_llm(_build_prompt(chunk, outstanding_rows), config)
                 llm_answers.update(validate(
                     parse_llm_json(raw), {r["txn_id"] for r in chunk}, entry_ids))
-            except Exception as exc:  # network, auth, bad JSON: fall back to rules
+                start += CHUNK_SIZE
+            except requests.HTTPError as exc:
+                # Model renamed or retired: ask the provider what this key can use,
+                # switch to the best available model once, and retry the same chunk.
+                status = exc.response.status_code if exc.response is not None else None
+                if status in (400, 404) and not retried_model:
+                    retried_model = True
+                    try:
+                        replacement = pick_model(list_models(config), config["base_url"])
+                    except Exception:
+                        replacement = None
+                    if replacement and replacement != config["model"]:
+                        config["model"] = replacement
+                        continue
+                error = _friendly_error(exc)
+                break
+            except Exception as exc:  # network, timeout, bad JSON: fall back to rules
                 error = _friendly_error(exc)
                 break
 
@@ -256,7 +319,7 @@ def categorise(bank_only, outstanding, use_llm: bool = True, config: dict = None
     for row in bank_rows:
         answer = llm_answers.get(row["txn_id"])
         if answer:
-            results.append({**row, **answer, "source": "LLM",
+            results.append({**row, **answer, "source": "LLM", "model": config["model"],
                             "needs_review": answer["category"] == "Other"})
         else:
             category = rule_based_category(row["description"])
