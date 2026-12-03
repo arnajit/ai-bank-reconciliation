@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -51,9 +52,10 @@ KEYWORD_RULES = [
     (r"tds|gst pay|tax", "Tax"),
 ]
 
-TIMEOUT_SECONDS = 45        # per request
-TIME_BUDGET_SECONDS = 150   # for the whole LLM step, including retries
-CHUNK_SIZE = 25             # transactions per LLM request
+TIMEOUT_SECONDS = 40        # per request; a slower model is swapped for another
+TIME_BUDGET_SECONDS = 120   # for the whole LLM step, including retries
+CHUNK_SIZE = 20             # transactions per LLM request
+PARALLEL_REQUESTS = 3       # chunks sent at the same time after the first succeeds
 MAX_LLM_TRANSACTIONS = 100  # cap per run; the rest use keyword rules
 MAX_MODELS_TO_TRY = 4       # when a model is busy, missing or too slow
 RETRY_WAIT_SECONDS = 2
@@ -65,7 +67,7 @@ PROVIDERS = {
     "Google Gemini (free tier)": {
         "kind": "openai_compatible",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model": "gemini-flash-latest",  # Google's alias for the current Flash model
+        "model": "gemini-flash-lite-latest",  # Google's alias for the current fast model
         "key_url": "https://aistudio.google.com/apikey",
         "free": True,
         "steps": ["Open Google AI Studio and sign in with any Google account.",
@@ -136,7 +138,7 @@ These ledger entries are still unmatched (outstanding):
 For EACH bank transaction:
 1. Pick one category from: {", ".join(CATEGORIES)}.
 2. If one of the outstanding ledger entries is a likely match, give its entry_id, otherwise null.
-3. Give a one-sentence reason.
+3. Give a short reason (at most 12 words).
 
 Reply with ONLY a JSON array, no other text:
 [{{"txn_id": "...", "category": "...", "suggested_entry_id": null, "reason": "..."}}]"""
@@ -173,9 +175,9 @@ def _call_llm(prompt: str, config: dict) -> str:
         "temperature": 0,
     }
     # Gemini models "think" before answering by default, which is slow and can
-    # time out. This is a simple task, so ask for minimal thinking.
+    # time out. This is a simple classification task, so ask for minimal thinking.
     if _host(base_url) == "generativelanguage.googleapis.com" and config.get("low_reasoning", True):
-        body["reasoning_effort"] = "low"
+        body["reasoning_effort"] = "minimal"
     response = requests.post(
         f"{base_url}/chat/completions",
         headers={"Authorization": f"Bearer {config['api_key']}"},
@@ -193,8 +195,10 @@ _UNSUITABLE = ("embed", "tts", "audio", "image", "vision", "whisper", "guard", "
                "robotics", "computer-use", "veo", "imagen", "lyria", "native")
 # Preferred model families per provider, best first (regular expressions).
 _PREFERRED = {
-    "generativelanguage.googleapis.com": [r"flash-latest$", r"flash(?!-lite)", r"flash-lite",
-                                          r"pro"],
+    # Flash-Lite first: it is the fastest, has the most free quota, and is
+    # plenty for categorising bank lines. Then Flash, then Pro (slow).
+    "generativelanguage.googleapis.com": [r"flash-lite-latest$", r"flash-lite", r"flash-latest$",
+                                          r"flash", r"pro"],
     "api.groq.com": [r"llama-3\.3-70b", r"gpt-oss-120b", r"llama-4", r"gpt-oss", r"qwen",
                      r"llama"],
     "openrouter.ai": [r":free$"],
@@ -373,7 +377,7 @@ class _Session:
                         _host(self.config["base_url"]) == "generativelanguage.googleapis.com":
                     self.config["low_reasoning"] = False  # model may not accept the setting
                     continue
-                if (status in RETRYABLE or status == "timeout") and not retried:
+                if status in RETRYABLE and not retried:
                     retried = True
                     time.sleep(RETRY_WAIT_SECONDS)
                     continue
@@ -440,26 +444,41 @@ def categorise(bank_only, outstanding, use_llm: bool = True, config: dict = None
         return []
 
     config = config or (config_from_env() if use_llm else None)
-    llm_answers, error, session = {}, None, None
+    llm_answers, error = {}, None
     if use_llm and config:
-        session = _Session(config)
         entry_ids = {r["entry_id"] for r in outstanding_rows}
         to_send = bank_rows[:MAX_LLM_TRANSACTIONS]
-        for start in range(0, len(to_send), CHUNK_SIZE):
-            chunk = to_send[start:start + CHUNK_SIZE]
-            try:
-                raw = session.send(_build_prompt(chunk, outstanding_rows))
-                llm_answers.update(validate(
-                    parse_llm_json(raw), {r["txn_id"] for r in chunk}, entry_ids))
-            except Exception as exc:  # anything left over: fall back to rules
-                error = friendly_error(exc)
-                break
+        chunks = [to_send[i:i + CHUNK_SIZE] for i in range(0, len(to_send), CHUNK_SIZE)]
+
+        def run_chunk(session, chunk):
+            raw = session.send(_build_prompt(chunk, outstanding_rows))
+            answers = validate(parse_llm_json(raw), {r["txn_id"] for r in chunk}, entry_ids)
+            for answer in answers.values():
+                answer["model"] = session.config["model"]
+            return answers
+
+        # The first request finds a model that works (switching if needed) ...
+        session = _Session(config)
+        try:
+            llm_answers.update(run_chunk(session, chunks[0]))
+        except Exception as exc:  # anything left over: fall back to rules
+            error = friendly_error(exc)
+        # ... then the remaining chunks go out at the same time with that model.
+        if error is None and len(chunks) > 1:
+            settled = dict(session.config)
+            with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+                futures = [pool.submit(run_chunk, _Session(settled), c) for c in chunks[1:]]
+                for future in futures:
+                    try:
+                        llm_answers.update(future.result())
+                    except Exception as exc:
+                        error = friendly_error(exc)
 
     results = []
     for row in bank_rows:
         answer = llm_answers.get(row["txn_id"])
         if answer:
-            results.append({**row, **answer, "source": "LLM", "model": session.config["model"],
+            results.append({**row, **answer, "source": "LLM",
                             "needs_review": answer["category"] == "Other"})
         else:
             category = rule_based_category(row["description"])
