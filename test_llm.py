@@ -164,3 +164,39 @@ def test_gemini_asks_for_low_reasoning(messy):
     assert all(c["body"].get("reasoning_effort") == "low" for c in calls)
     _, calls, _ = run(messy, "Groq (free tier)")
     assert all("reasoning_effort" not in c["body"] for c in calls)
+
+
+# ---- Google's invalid-key response and the native model list ----------------
+GOOGLE_BAD_KEY = [{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.",
+                             "status": "INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}]
+
+
+def test_google_400_bad_key_is_reported_as_key_problem():
+    original = requests.get
+    requests.get = lambda *a, **k: FakeResponse(GOOGLE_BAD_KEY, 400)
+    try:
+        config = {**llm.PROVIDERS["Google Gemini (free tier)"], "api_key": SECRET_KEY}
+        with pytest.raises(requests.HTTPError) as caught:
+            llm.available_models(config)
+    finally:
+        requests.get = original
+    message = llm.friendly_error(caught.value)
+    assert "API key was rejected" in message and SECRET_KEY not in message
+
+
+def test_gemini_native_model_list_used_as_fallback():
+    def get(url, headers=None, params=None, timeout=None):
+        if url.endswith("/openai/models"):
+            return FakeResponse({"error": {"code": 400, "message": "Not supported"}}, 400)
+        assert headers == {"x-goog-api-key": SECRET_KEY} and SECRET_KEY not in url
+        return FakeResponse({"models": [
+            {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+        ]})
+    original = requests.get
+    requests.get = get
+    try:
+        config = {**llm.PROVIDERS["Google Gemini (free tier)"], "api_key": SECRET_KEY}
+        assert llm.available_models(config) == ["gemini-3.5-flash"]
+    finally:
+        requests.get = original
