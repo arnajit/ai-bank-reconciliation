@@ -17,6 +17,7 @@ import requests
 
 CATEGORIES = [
     "Bank charges",
+    "Payment gateway fees",
     "Interest income",
     "Refund",
     "Customer receipt",
@@ -24,10 +25,19 @@ CATEGORIES = [
     "Salary",
     "Rent",
     "Tax",
+    "Insurance",
+    "Utilities",
+    "Software & subscriptions",
+    "Office expenses",
+    "Cash withdrawal",
     "Transfer",
     "Other",
 ]
 
+# Deliberately simple keyword rules, used when no LLM is available. They only
+# look for words, not meaning, so they miss abbreviations like "CHRGS" and get
+# fooled by words inside other words ("CURRENT" contains "rent"). The messy
+# sample data shows exactly where they fail and why the LLM step exists.
 KEYWORD_RULES = [
     (r"charge|fee|gst|sms", "Bank charges"),
     (r"\bint\b|int\.|interest", "Interest income"),
@@ -167,7 +177,8 @@ def categorise(bank_only, outstanding, use_llm: bool = True) -> list:
     for row in bank_rows:
         answer = llm_answers.get(row["txn_id"])
         if answer:
-            results.append({**row, **answer, "source": "LLM"})
+            results.append({**row, **answer, "source": "LLM",
+                            "needs_review": answer["category"] == "Other"})
         else:
             results.append({
                 **row,
@@ -176,4 +187,5 @@ def categorise(bank_only, outstanding, use_llm: bool = True) -> list:
                 "reason": "Keyword rule" + (f" (LLM unavailable: {error})" if error else ""),
                 "source": "Rules",
             })
+            results[-1]["needs_review"] = results[-1]["category"] == "Other"
     return results
